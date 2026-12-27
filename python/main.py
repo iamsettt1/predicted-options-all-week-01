@@ -585,6 +585,72 @@ class Bot:
                     self.close_side(record, side, "stop-loss", positions)
         return False
 
+    def complete_partial(self, record: dict[str, Any],
+                         positions: dict[str, dict[str, Any]],
+                         spot_price: float | None) -> None:
+        """Finish a condor whose legs partly refused (e.g. wide spreads).
+
+        Wings before shorts, exactly as at entry; a held short with no wing
+        is rescued first. If no leg stands at all, mark the record closed so
+        the entry logic can re-strike at the current spot next tick.
+        """
+        legs, contracts = record["legs"], int(record["contracts"])
+        held = {k: fnum(positions.get(sym, {}).get("qty")) or 0
+                for k, sym in legs.items()}
+        if all(v == 0 for v in held.values()):
+            log("condor_no_legs_standing", underlying=record["underlying"])
+            record["status"] = "closed"
+            record["closed_sides"] = ["put", "call"]
+            self.state.save()
+            return
+        strikes = record.get("strikes", {})
+        for side in ("put", "call"):
+            if side in record.get("closed_sides", []):
+                continue
+            short, wing = f"short_{side}", f"long_{side}"
+            if held[short] < 0 and held[wing] <= 0:
+                log("complete_rescue_wing", underlying=record["underlying"],
+                    side=side)
+                order = self.place(legs[wing], "buy", contracts, "rescue wing")
+                if not self.filled(order, contracts) and not self.dry_run:
+                    self.place(legs[short], "buy", contracts,
+                               "close naked short")
+                continue
+            if held[wing] <= 0:
+                # Do not chase a side spot has already run through.
+                if spot_price is not None and (
+                        (side == "put" and spot_price <= strikes.get("short_put", 0))
+                        or (side == "call"
+                            and spot_price >= strikes.get("short_call", 1e18))):
+                    continue
+                order = self.place(legs[wing], "buy", contracts,
+                                   f"complete {wing}")
+                if order is not None:
+                    record.setdefault("fill_prices", {})[wing] = \
+                        fnum(order.get("avg_fill_price"))
+                if not (self.filled(order, contracts) or self.dry_run
+                        or not self.commit8_valid):
+                    continue
+                held[wing] = contracts
+            if held[short] >= 0 and held[wing] > 0:
+                order = self.place(legs[short], "sell", contracts,
+                                   f"complete {short}")
+                if order is not None:
+                    record.setdefault("fill_prices", {})[short] = \
+                        fnum(order.get("avg_fill_price"))
+        fp = record.get("fill_prices", {})
+        if all(fp.get(k) is not None for k in legs) \
+                and not record.get("entry_credit_total"):
+            per_share = (fp["short_put"] + fp["short_call"]
+                         - fp["long_put"] - fp["long_call"])
+            record["entry_credit_per_share"] = per_share
+            record["entry_credit_total"] = per_share * contracts * 100
+            for side, short, wing in (("put", "short_put", "long_put"),
+                                      ("call", "short_call", "long_call")):
+                record[f"{side}_credit_total"] = \
+                    (fp[short] - fp[wing]) * contracts * 100
+        self.state.save()
+
     # -- one tick -------------------------------------------------------------
     def tick(self) -> dict[str, Any]:
         self.actions = []
@@ -641,6 +707,14 @@ class Bot:
             drawdown = 1.0 - equity / start_equity if start_equity else 0.0
             sessions_left = sum(1 for d in RACE_SESSIONS if d >= today)
             condors = self.state.data.setdefault("condors", {})
+            for underlying, record in list(condors.items()):
+                if record.get("status") == "open":
+                    legs = record.get("legs", {})
+                    if any((fnum(positions.get(sym, {}).get("qty")) or 0) == 0
+                           for sym in legs.values()):
+                        self.complete_partial(
+                            record, positions,
+                            (spot.get(underlying) or {}).get("price"))
             for underlying in UNDERLYINGS:
                 record = condors.get(underlying)
                 if record and record.get("status") in ("open", "entering"):
