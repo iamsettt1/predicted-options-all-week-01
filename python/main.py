@@ -391,6 +391,25 @@ class Bot:
             return None
         order = accepted.get("order") if isinstance(accepted.get("order"), dict) else {}
         self._last_refusal = str(order.get("reason") or "")
+        # Venue rejects asynchronously (feed_capacity etc.): poll briefly
+        # for a terminal status so the capacity retry can react this tick.
+        oid = order.get("id")
+        if oid and not (fnum(order.get("filled_qty")) or 0) and \
+                str(order.get("status", "")).lower() in \
+                ("accepted", "new", "open", "pending"):
+            for _ in range(3):
+                time.sleep(2)
+                try:
+                    doc = self.api.get(f"/v1/orders/{oid}")
+                except Exception:  # noqa: BLE001
+                    break
+                cur = doc.get("order") if isinstance(doc.get("order"), dict) else doc
+                if isinstance(cur, dict) and cur.get("status"):
+                    order = cur
+                    self._last_refusal = str(order.get("reason") or "")
+                    if str(order.get("status", "")).lower() in \
+                            ("filled", "rejected", "cancelled", "expired"):
+                        break
         log("order", symbol=symbol, side=side, qty=qty, tag=tag, why=why,
             status=order.get("status"), filled_qty=order.get("filled_qty"),
             avg_fill_price=order.get("avg_fill_price"), reason=order.get("reason"))
