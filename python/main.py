@@ -658,6 +658,70 @@ class Bot:
                     self.close_side(record, side, "stop-loss", positions)
         return False
 
+    def _backfill_credit(self, record: dict[str, Any],
+                         positions: dict[str, dict[str, Any]]) -> None:
+        """Async fills leave fill_prices null, so entry credit (and with it
+        take-profit / side stop-loss) never arms. Backfill from each held
+        leg's avg_cost, which is the actual entry price."""
+        if record.get("entry_credit_total"):
+            return
+        legs = record.get("legs", {})
+        fp = record.setdefault("fill_prices", {})
+        for leg, sym in legs.items():
+            if fp.get(leg) is None:
+                avg = fnum(positions.get(sym, {}).get("avg_cost"))
+                if avg is not None and avg > 0:
+                    fp[leg] = avg
+        if legs and all(fp.get(k) is not None for k in legs):
+            contracts = int(record["contracts"])
+            per_share = (fp["short_put"] + fp["short_call"]
+                         - fp["long_put"] - fp["long_call"])
+            record["entry_credit_per_share"] = per_share
+            record["entry_credit_total"] = per_share * contracts * 100
+            for side, short, wing in (("put", "short_put", "long_put"),
+                                      ("call", "short_call", "long_call")):
+                record[f"{side}_credit_total"] = \
+                    (fp[short] - fp[wing]) * contracts * 100
+            log("entry_credit_backfilled", underlying=record["underlying"],
+                entry_credit_total=record["entry_credit_total"])
+            self.state.save()
+
+    def _restrike_short(self, record: dict[str, Any], side: str,
+                        spot_price: float | None) -> bool:
+        """Move a capacity-refused short leg to the nearest $5 strike.
+
+        Observed 2026-12-28: the SPY 718 / QQQ 658 short puts were refused
+        feed_capacity down to qty 1 across ticks while every other leg
+        filled; round $5 strikes carry the feed volume. The new short sits
+        < $5 closer to spot (still >= 1.5% OTM, wing already held in full,
+        so risk stays defined; width grows by < $5). One-shot: a strike
+        already on the $5 grid is never moved again, so this cannot ratchet
+        toward spot tick after tick.
+        """
+        if spot_price is None or spot_price <= 0:
+            return False
+        short = f"short_{side}"
+        strikes = record.get("strikes", {})
+        old = int(strikes.get(short) or 0)
+        if old <= 0 or old % 5 == 0:
+            return False
+        new = old + (5 - old % 5) if side == "put" else old - (old % 5)
+        if side == "put" and new > spot_price * 0.985:
+            return False
+        if side == "call" and new < spot_price * 1.015:
+            return False
+        expiry = date.fromisoformat(record["expiry"])
+        kind = "P" if side == "put" else "C"
+        strikes[short] = new
+        record["legs"][short] = occ_symbol(record["underlying"], expiry,
+                                           kind, new)
+        record.setdefault("fill_prices", {})[short] = None
+        log("restrike_short", underlying=record["underlying"], side=side,
+            old_strike=old, new_strike=new, spot=spot_price,
+            symbol=record["legs"][short])
+        self.state.save()
+        return True
+
     def complete_partial(self, record: dict[str, Any],
                          positions: dict[str, dict[str, Any]],
                          spot_price: float | None) -> None:
@@ -719,6 +783,22 @@ class Bot:
                     record.setdefault("fill_prices", {})[short] = \
                         fnum(order.get("avg_fill_price"))
                 held[short] -= got
+                # Capacity-refused down to qty 1 with nothing held and the
+                # wing in full: re-strike to the nearest $5 strike (feed
+                # volume lives there) and sell that instead, same tick.
+                refusal = getattr(self, "_last_refusal", "").lower()
+                if got == 0 and held[short] == 0 \
+                        and held[wing] >= contracts \
+                        and ("feed_capacity" in refusal
+                             or "volume_cap" in refusal) \
+                        and self._restrike_short(record, side, spot_price):
+                    order = self.place(legs[short], "sell", want,
+                                       f"complete {short} restruck")
+                    got = int(fnum((order or {}).get("filled_qty")) or 0)
+                    if order is not None and got:
+                        record.setdefault("fill_prices", {})[short] = \
+                            fnum(order.get("avg_fill_price"))
+                    held[short] -= got
         fp = record.get("fill_prices", {})
         if all(fp.get(k) is not None for k in legs) \
                 and not record.get("entry_credit_total"):
@@ -777,6 +857,10 @@ class Bot:
             self.state.save()
             log("tick", **summary)
             return summary
+
+        for record in self.state.data.get("condors", {}).values():
+            if record.get("status") in ("open", "entering"):
+                self._backfill_credit(record, positions)
 
         force_closed = False
         if session_open:
