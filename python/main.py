@@ -350,7 +350,7 @@ class Bot:
         self.actions: list[dict[str, Any]] = []
 
     # -- order plumbing -----------------------------------------------------
-    def place(self, symbol: str, side: str, qty: int, why: str) -> dict[str, Any] | None:
+    def _place_once(self, symbol: str, side: str, qty: int, why: str) -> dict[str, Any] | None:
         """Place one tagged single-leg option market order. Returns the
         accepted order dict, or None if refused / dry-run / not allowed."""
         if self.dry_run or not self.commit8_valid:
@@ -374,6 +374,7 @@ class Bot:
         try:
             accepted = self.api.post_order(payload)
         except ApiError as exc:
+            self._last_refusal = str(exc)
             log("order_refused", symbol=symbol, side=side, qty=qty, tag=tag,
                 why=why, error=str(exc)[:300])
             self.actions.append({"refused": True, "symbol": symbol, "side": side,
@@ -389,6 +390,7 @@ class Bot:
                                  "why": why})
             return None
         order = accepted.get("order") if isinstance(accepted.get("order"), dict) else {}
+        self._last_refusal = str(order.get("reason") or "")
         log("order", symbol=symbol, side=side, qty=qty, tag=tag, why=why,
             status=order.get("status"), filled_qty=order.get("filled_qty"),
             avg_fill_price=order.get("avg_fill_price"), reason=order.get("reason"))
@@ -398,6 +400,53 @@ class Bot:
                              "filled_qty": order.get("filled_qty"),
                              "avg_fill_price": order.get("avg_fill_price")})
         return order
+
+    def place(self, symbol: str, side: str, qty: int, why: str) -> dict[str, Any] | None:
+        """Place qty, retrying smaller on feed_capacity/volume_cap refusals.
+
+        The venue caps fills by feed volume, so a full-size short can be
+        rejected outright; halving until it fills (then topping up the
+        remainder at the size that worked) gets the leg on. Returns a
+        synthetic order with total filled_qty across attempts.
+        """
+        if self.dry_run or not self.commit8_valid or qty <= 1:
+            return self._place_once(symbol, side, qty, why)
+        remaining, cap, total_filled, cost = qty, qty, 0, 0.0
+        last: dict[str, Any] | None = None
+        for _ in range(8):
+            if remaining <= 0:
+                break
+            attempt = min(remaining, cap)
+            self._last_refusal = ""
+            order = self._place_once(symbol, side, attempt, why)
+            last = order
+            filled_qty = int(fnum((order or {}).get("filled_qty")) or 0)
+            if filled_qty:
+                total_filled += filled_qty
+                remaining -= filled_qty
+                price = fnum((order or {}).get("avg_fill_price"))
+                if price is not None:
+                    cost += price * filled_qty
+            refusal = getattr(self, "_last_refusal", "").lower()
+            capacity = "feed_capacity" in refusal or "volume_cap" in refusal
+            if remaining <= 0:
+                break
+            if capacity or filled_qty < attempt:
+                if attempt <= 1:
+                    break
+                cap = max(1, attempt // 2)
+                log("capacity_retry_smaller", symbol=symbol, side=side,
+                    attempt=attempt, filled=filled_qty, next_cap=cap,
+                    remaining=remaining, why=why)
+                continue
+            if filled_qty:
+                continue  # top up remainder at the size that filled
+            break
+        if last is None and total_filled == 0:
+            return None
+        return {"status": "filled" if remaining <= 0 else "partial",
+                "filled_qty": total_filled,
+                "avg_fill_price": (cost / total_filled) if total_filled else None}
 
     def _reconcile(self, tag: str) -> dict[str, Any] | None:
         try:
@@ -608,36 +657,44 @@ class Bot:
             if side in record.get("closed_sides", []):
                 continue
             short, wing = f"short_{side}", f"long_{side}"
-            if held[short] < 0 and held[wing] <= 0:
-                log("complete_rescue_wing", underlying=record["underlying"],
-                    side=side)
-                order = self.place(legs[wing], "buy", contracts, "rescue wing")
-                if not self.filled(order, contracts) and not self.dry_run:
-                    self.place(legs[short], "buy", contracts,
-                               "close naked short")
-                continue
-            if held[wing] <= 0:
-                # Do not chase a side spot has already run through.
-                if spot_price is not None and (
-                        (side == "put" and spot_price <= strikes.get("short_put", 0))
-                        or (side == "call"
-                            and spot_price >= strikes.get("short_call", 1e18))):
-                    continue
-                order = self.place(legs[wing], "buy", contracts,
-                                   f"complete {wing}")
-                if order is not None:
+            breached = spot_price is not None and (
+                (side == "put" and spot_price <= strikes.get("short_put", 0))
+                or (side == "call"
+                    and spot_price >= strikes.get("short_call", 1e18)))
+            # Wing first: top a partial wing up to full contracts (a held
+            # short makes this a rescue, done even if spot breached).
+            if held[wing] < contracts and (held[short] < 0 or not breached):
+                want = int(contracts - held[wing])
+                order = self.place(legs[wing], "buy", want,
+                                   f"complete {wing}" if held[short] >= 0
+                                   else "rescue wing")
+                got = int(fnum((order or {}).get("filled_qty")) or 0)
+                if self.dry_run or not self.commit8_valid:
+                    got = want
+                if order is not None and got:
                     record.setdefault("fill_prices", {})[wing] = \
                         fnum(order.get("avg_fill_price"))
-                if not (self.filled(order, contracts) or self.dry_run
-                        or not self.commit8_valid):
-                    continue
-                held[wing] = contracts
-            if held[short] >= 0 and held[wing] > 0:
-                order = self.place(legs[short], "sell", contracts,
+                held[wing] += got
+                if held[short] < 0 and held[wing] < -held[short] \
+                        and not self.dry_run:
+                    # Still naked beyond the wing: buy back the excess.
+                    self.place(legs[short], "buy",
+                               int(-held[short] - held[wing]),
+                               "close naked short excess")
+                    held[short] = -held[wing]
+            # Short: top a partial short (e.g. -3 of 5) up to the wing size.
+            target = min(contracts, held[wing])
+            if not breached and held[short] > -target:
+                want = int(target + held[short])
+                order = self.place(legs[short], "sell", want,
                                    f"complete {short}")
-                if order is not None:
+                got = int(fnum((order or {}).get("filled_qty")) or 0)
+                if self.dry_run or not self.commit8_valid:
+                    got = want
+                if order is not None and got:
                     record.setdefault("fill_prices", {})[short] = \
                         fnum(order.get("avg_fill_price"))
+                held[short] -= got
         fp = record.get("fill_prices", {})
         if all(fp.get(k) is not None for k in legs) \
                 and not record.get("entry_credit_total"):
@@ -710,8 +767,9 @@ class Bot:
             for underlying, record in list(condors.items()):
                 if record.get("status") == "open":
                     legs = record.get("legs", {})
-                    if any((fnum(positions.get(sym, {}).get("qty")) or 0) == 0
-                           for sym in legs.values()):
+                    want = int(record.get("contracts") or 0)
+                    if any(abs(fnum(positions.get(sym, {}).get("qty")) or 0)
+                           != want for sym in legs.values()):
                         self.complete_partial(
                             record, positions,
                             (spot.get(underlying) or {}).get("price"))
