@@ -431,7 +431,7 @@ class Bot:
             capacity = "feed_capacity" in refusal or "volume_cap" in refusal
             if remaining <= 0:
                 break
-            if capacity or filled_qty < attempt:
+            if capacity:
                 if attempt <= 1:
                     break
                 cap = max(1, attempt // 2)
@@ -439,8 +439,13 @@ class Bot:
                     attempt=attempt, filled=filled_qty, next_cap=cap,
                     remaining=remaining, why=why)
                 continue
-            if filled_qty:
+            if filled_qty and filled_qty >= attempt:
                 continue  # top up remainder at the size that filled
+            if order is not None and str(order.get("status", "")).lower() \
+                    in ("accepted", "new", "open", "pending"):
+                log("order_resting_no_retry", symbol=symbol, side=side,
+                    attempt=attempt, filled=filled_qty, why=why)
+                break
             break
         if last is None and total_filled == 0:
             return None
